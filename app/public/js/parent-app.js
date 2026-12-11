@@ -149,6 +149,44 @@
    catch(error){const statusNode=document.getElementById('cqRecurringStatus');if(statusNode&&cloudIdentity()===owner)statusNode.textContent='대기열 조회 실패: '+error.message;}
    finally{button.disabled=false;}
  });
+
+ // Parent-only make-up approval for missed, unsubmitted server lessons.
+ let makeupOwner='',makeupRows=[],makeupStatus='',makeupBusy=false;
+ async function refreshMakeupLessons(){
+  const owner=cloudIdentity();
+  if(!owner)return;
+  if(makeupOwner!==owner){makeupOwner=owner;makeupRows=[];makeupStatus='';}
+  try{
+   const rows=await parentRpc('cq_v4_parent_missed_lessons');
+   if(cloudIdentity()!==owner)return;
+   if(!Array.isArray(rows))throw Error('보충 수업 목록 조회 실패');
+   makeupRows=rows;
+  }catch(error){if(cloudIdentity()===owner){makeupRows=[];makeupStatus='보충 수업 목록 조회 실패: '+error.message;}}
+ }
+ const makeupPanel=()=>{
+  if(!session||!parentUnlocked||makeupOwner!==cloudIdentity()||(!makeupRows.length&&!makeupStatus))return '';
+  return `<section class="card" id="cqMakeupPanel"><h2>미완료 수업 · 보충 승인</h2><p class="muted">지난 수업 중 미제출 항목입니다. 승인하면 해당 수업을 오늘 바로 학습할 수 있습니다.</p>${makeupRows.map(r=>`<div class="book"><b>${escapeHtml(studentLabel(r.student_user_id))}</b> · ${escapeHtml(r.lesson_date)}<p>${escapeHtml(r.title)}</p><button class="primary" type="button" data-makeup="approve" data-student="${escapeHtml(r.student_user_id)}" data-chapter="${escapeHtml(r.chapter_id)}" data-date="${escapeHtml(r.lesson_date)}" ${makeupBusy?'disabled':''}>오늘 보충 학습 승인</button></div>`).join('')}<button type="button" data-makeup="refresh" ${makeupBusy?'disabled':''}>보충 수업 새로고침</button><p role="status" aria-live="polite">${escapeHtml(makeupStatus)}</p></section>`;
+ };
+ document.addEventListener('click',async e=>{
+  const b=e.target.closest('[data-makeup]');
+  if(!b||b.disabled||makeupBusy||mode!=='parent'||!parentUnlocked||!session)return;
+  const owner=cloudIdentity();makeupBusy=true;b.disabled=true;makeupStatus='';
+  try{
+   if(b.dataset.makeup==='approve'){
+    const row=makeupRows.find(r=>r.student_user_id===b.dataset.student&&r.chapter_id===b.dataset.chapter&&r.lesson_date===b.dataset.date);
+    if(!row)throw Error('보충 수업을 새로고침하세요.');
+    const date=await parentRpc('cq_v4_parent_approve_makeup',{p_student_user_id:row.student_user_id,p_chapter_id:row.chapter_id,p_expected_date:row.lesson_date});
+    if(cloudIdentity()!==owner)return;
+    if(!/^\\d{4}-\\d{2}-\\d{2}$/.test(date||''))throw Error('승인 결과를 확인할 수 없습니다.');
+    await refreshPdfParentLists();
+    if(cloudIdentity()!==owner)return;
+    makeupStatus=studentLabel(row.student_user_id)+' · '+row.title+' · '+date+' 보충 승인 완료';
+   }
+   await refreshMakeupLessons();
+  }catch(error){if(cloudIdentity()===owner)makeupStatus='보충 수업 처리 실패: '+error.message;}
+  finally{makeupBusy=false;if(cloudIdentity()===owner)render();}
+ });
+
  let scheduleAutoOwner='',scheduleAutoBusy=false;
  async function loadServerSchedulesAutomatically(){
   const owner=cloudIdentity();
@@ -158,6 +196,7 @@
    await refreshPdfParentLists();
    const rows=await parentRpc('cq_v4_parent_list_lesson_releases');
    if(cloudIdentity()!==owner||!Array.isArray(rows))return;
+   await refreshMakeupLessons();if(cloudIdentity()!==owner)return;
    lessonReleases=rows;scheduleCheckedAt=new Date().toLocaleString('ko-KR',{timeZone:'Asia/Seoul'});scheduleError='';scheduleAutoOwner=owner;render();
   }catch(error){if(cloudIdentity()===owner){scheduleAutoOwner=owner;scheduleError='서버 일정 자동 조회 실패: '+error.message;render();}}
   finally{scheduleAutoBusy=false;}
@@ -178,6 +217,7 @@
    await refreshPdfParentLists();
    const rows=await parentRpc('cq_v4_parent_list_lesson_releases');
    if(owner!==cloudIdentity()||!Array.isArray(rows))throw Error('서버 응답 또는 계정 변경');
+   await refreshMakeupLessons();if(cloudIdentity()!==owner)return;
    lessonReleases=rows;scheduleCheckedAt=new Date().toLocaleString('ko-KR',{timeZone:'Asia/Seoul'});render();
   }catch(error){scheduleCheckedAt='';scheduleError='조회 실패: '+error.message;render();}
   finally{if(b.isConnected)b.disabled=false;}
@@ -820,7 +860,7 @@
    label.textContent=today+' · '+(days.length?days.map(d=>['일','월','화','수','목','금','토'][d]).join('·')+' 서버 배정':'학습 일정 미등록');
  }
  const originalRender=render;
- render=function(){originalRender();if(mode==='parent'){renderServerStudentHeader();const app=document.getElementById('app');if(app)app.insertAdjacentHTML('afterbegin',panel()+invitationPanel()+serverSchedulePanel()+`<details class="card" id="cqMaterialWorkflow"><summary style="cursor:pointer;font-weight:700">📚 학습 자료 제작·승인·게시 (12단계 펼치기)</summary><div class="note">① 서버 원본 PDF 등록 → ② 책·챕터 관리 → ③ 챕터 추가 → ④ 편집·AI 문제 생성 → ⑤ AI용 TXT 저장 → ⑥ 원본 PDF/TXT 등록 → ⑦ JSON 가져오기 → ⑧ 본문·정답·근거 검토 → ⑨ 부모 승인 저장 → ⑩ 게시 가능 확인 → ⑪ 서버 PDF·학생 선택 → ⑫ 승인 자료 게시·배정. 책·챕터 편집은 아래 기존 책 관리 화면에서 진행합니다. 승인과 서버 게시는 별도 작업입니다.</div>`+pdfParentPanel()+publicationChildrenPanel()+`</details>`+recurringPanel()+lessonReleasePanel()+feedbackPanel()+rereadPanel());organizeMaterialWorkflow();foldParentAdministration();if(!session&&!parentRestoreAttempted)queueMicrotask(restoreParentSession);if(session&&scheduleAutoOwner!==cloudIdentity()&&!scheduleAutoBusy)queueMicrotask(loadServerSchedulesAutomatically)}};
+ render=function(){originalRender();if(mode==='parent'){renderServerStudentHeader();const app=document.getElementById('app');if(app)app.insertAdjacentHTML('afterbegin',panel()+makeupPanel()+invitationPanel()+serverSchedulePanel()+`<details class="card" id="cqMaterialWorkflow"><summary style="cursor:pointer;font-weight:700">📚 학습 자료 제작·승인·게시 (12단계 펼치기)</summary><div class="note">① 서버 원본 PDF 등록 → ② 책·챕터 관리 → ③ 챕터 추가 → ④ 편집·AI 문제 생성 → ⑤ AI용 TXT 저장 → ⑥ 원본 PDF/TXT 등록 → ⑦ JSON 가져오기 → ⑧ 본문·정답·근거 검토 → ⑨ 부모 승인 저장 → ⑩ 게시 가능 확인 → ⑪ 서버 PDF·학생 선택 → ⑫ 승인 자료 게시·배정. 책·챕터 편집은 아래 기존 책 관리 화면에서 진행합니다. 승인과 서버 게시는 별도 작업입니다.</div>`+pdfParentPanel()+publicationChildrenPanel()+`</details>`+recurringPanel()+lessonReleasePanel()+feedbackPanel()+rereadPanel());organizeMaterialWorkflow();foldParentAdministration();if(!session&&!parentRestoreAttempted)queueMicrotask(restoreParentSession);if(session&&scheduleAutoOwner!==cloudIdentity()&&!scheduleAutoBusy)queueMicrotask(loadServerSchedulesAutomatically)}};
  document.addEventListener('click',async e=>{
   const b=e.target.closest('[data-parent-invite]');if(!b)return;
   if(mode!=='parent'||!parentUnlocked||!session||!project){inviteStatus('부모 Supabase 로그인이 필요합니다.');return;}
